@@ -126,6 +126,11 @@ pub struct PdgMeasurementValue {
     pub sort: isize,
 }
 
+impl PdgMeasurementValue {
+    pub(crate) const COLUMNS: &'static str = "v.column_name, v.value_text, v.unit_text, v.display_value_text, v.display_power_of_ten, v.display_in_percent, v.limit_type, v.used_in_average, v.used_in_fit, v.value, v.error_positive, v.error_negative, v.stat_error_positive, v.stat_error_negative, v.syst_error_positive, v.syst_error_negative, v.sort";
+    const COLUMN_COUNT: usize = 17;
+}
+
 impl TryFrom<&Row<'_>> for PdgMeasurementValue {
     type Error = rusqlite::Error;
 
@@ -173,5 +178,36 @@ impl Display for PdgMeasurementValue {
         }
 
         Ok(())
+    }
+}
+
+/// A value and its parent measurement identified within one PDG database snapshot.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PdgMeasurementValueRow {
+    /// Primary key in the snapshot's `pdgmeasurement` table.
+    pub measurement_id: i64,
+    /// Primary key in the snapshot's `pdgmeasurement_values` table.
+    pub value_id: i64,
+    /// Bibliographic reference for the parent measurement.
+    pub reference: PdgReference,
+    /// Comment for the parent measurement in the Listings.
+    pub comment: Option<String>,
+    /// Confidence level of the parent measurement.
+    pub confidence_level: Option<f64>,
+    /// Reported value and uncertainties.
+    pub value: PdgMeasurementValue,
+}
+
+impl PdgMeasurementValueRow {
+    pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let offset = PdgMeasurementValue::COLUMN_COUNT;
+        Ok(Self {
+            value: PdgMeasurementValue::try_from(row)?,
+            measurement_id: row.get(offset)?,
+            value_id: row.get(offset + 1)?,
+            comment: row.get(offset + 2)?,
+            confidence_level: row.get(offset + 3)?,
+            reference: PdgReference::from_row(row, offset + 4)?,
+        })
     }
 }

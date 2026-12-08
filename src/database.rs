@@ -119,7 +119,7 @@ pub fn ensure_database() -> PdgResult<PathBuf> {
     match validate_database(&path) {
         Ok(()) => Ok(path),
         Err(error) if should_download_after(&path, &error) => {
-            download_database(&path)?;
+            download_database(&path, true)?;
             validate_database(&path)?;
             Ok(path)
         }
@@ -133,12 +133,43 @@ pub fn cached_database() -> PdgResult<PathBuf> {
     }
 
     let path = cached_database_path()?;
-    match validate_database(&path) {
-        Ok(()) => Ok(path),
+    validate_cached_database(&path)?;
+    Ok(path)
+}
+
+pub fn cached_or_download_database(snapshot: Option<&Path>) -> PdgResult<PathBuf> {
+    if let Some(path) = snapshot
+        .map(Path::to_path_buf)
+        .or_else(configured_database_path)
+    {
+        populate_missing_cache(&path, !offline(), |path| download_database(path, false))?;
+        return Ok(path);
+    }
+
+    let path = cached_database_path()?;
+    populate_missing_cache(&path, !offline(), |path| download_database(path, false))?;
+    validate_cached_database(&path)?;
+    Ok(path)
+}
+
+fn populate_missing_cache(
+    path: &Path,
+    allow_download: bool,
+    fetch: impl FnOnce(&Path) -> PdgResult<()>,
+) -> PdgResult<()> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && allow_download => fetch(path),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+fn validate_cached_database(path: &Path) -> PdgResult<()> {
+    match validate_database(path) {
         Err(PdgError::Io(source)) if source.kind() == io::ErrorKind::NotFound => {
-            Err(PdgError::OfflineDatabaseMissing(path))
+            Err(PdgError::OfflineDatabaseMissing(path.to_path_buf()))
         }
-        Err(error) => Err(error),
+        result => result,
     }
 }
 
@@ -181,10 +212,11 @@ fn should_download_after(path: &Path, error: &PdgError) -> bool {
     )
 }
 
-fn download_database(path: &Path) -> PdgResult<()> {
-    let Some(parent) = path.parent() else {
-        return Err(PdgError::CacheDirectoryUnavailable);
-    };
+fn download_database(path: &Path, replace_existing: bool) -> PdgResult<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
     eprintln!("Downloading PDG database from {DATABASE_URL}");
@@ -211,7 +243,13 @@ fn download_database(path: &Path) -> PdgResult<()> {
 
     validate_size(&temp_path, size)?;
     validate_hash(&temp_path, &format!("{:x}", hasher.finalize()))?;
-    temp.persist(path).map_err(|error| error.error)?;
+    if replace_existing {
+        temp.persist(path).map_err(|error| error.error)?;
+    } else if let Err(error) = temp.persist_noclobber(path)
+        && error.error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error.error.into());
+    }
     Ok(())
 }
 
@@ -257,4 +295,37 @@ fn hash_file(path: &Path) -> PdgResult<String> {
         hasher.update(&buffer[..bytes_read]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_fetch_runs_only_when_the_file_is_missing_and_downloads_are_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILENAME);
+        assert!(matches!(
+            populate_missing_cache(&path, true, |target| {
+                assert_eq!(target, path);
+                Err(PdgError::Download("test request".into()))
+            }),
+            Err(PdgError::Download(_))
+        ));
+        populate_missing_cache(&path, false, |_| {
+            panic!("offline cache attempted a download")
+        })
+        .unwrap();
+
+        fs::write(&path, b"existing invalid file").unwrap();
+        populate_missing_cache(&path, true, |_| {
+            panic!("existing file attempted a download")
+        })
+        .unwrap();
+        assert!(matches!(
+            validate_cached_database(&path),
+            Err(PdgError::DatabaseSizeMismatch { .. })
+        ));
+        assert_eq!(fs::read(path).unwrap(), b"existing invalid file");
+    }
 }

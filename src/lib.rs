@@ -169,6 +169,7 @@ pub enum PdgError {
 #[derive(Debug)]
 pub struct Pdg {
     conn: Connection,
+    path: PathBuf,
     info: PdgDatabaseInfo,
     edition_override: Option<String>,
 }
@@ -207,6 +208,18 @@ impl Pdg {
         Self::open_path(database::cached_database()?)
     }
 
+    /// Opens a database read-only and downloads the default snapshot if the file is missing.
+    ///
+    /// An explicit path takes precedence over `PDG_RS_DB_PATH` and the default cache.
+    /// Existing explicit files can hold any supported release. An invalid default
+    /// cache file returns a verification error. `PDG_RS_OFFLINE` disables the download.
+    ///
+    /// # Errors
+    /// Returns an error if acquisition, verification, or opening fails.
+    pub fn open_cached_or_download(snapshot: Option<&Path>) -> PdgResult<Self> {
+        Self::open_path(database::cached_or_download_database(snapshot)?)
+    }
+
     /// Opens an existing PDG `SQLite` database at `path` read-only.
     ///
     /// This is useful for applications that manage their own database file or
@@ -239,6 +252,7 @@ impl Pdg {
         })?;
         Ok(Self {
             conn,
+            path: path.to_path_buf(),
             info,
             edition_override: None,
         })
@@ -256,6 +270,12 @@ impl Pdg {
     #[must_use]
     pub const fn database_info(&self) -> &PdgDatabaseInfo {
         &self.info
+    }
+
+    /// Returns the path supplied when opening the database.
+    #[must_use]
+    pub fn database_path(&self) -> &Path {
+        &self.path
     }
 
     /// Lists the editions with numeric data in this database, newest first.
@@ -701,14 +721,26 @@ impl Pdg {
     ///
     /// Returns a database error if the query cannot be executed.
     pub fn data_for(&self, pdgid: impl Into<String>) -> PdgResult<Vec<DataEntry<'_>>> {
-        let pdgid = pdgid.into();
+        self.data_for_edition(pdgid.into(), self.edition())
+    }
+
+    /// Returns numeric rows for an exact PDG identifier and edition without changing the selected edition.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the query cannot be executed.
+    pub fn data_for_edition(
+        &self,
+        pdgid: impl AsRef<str>,
+        edition: &str,
+    ) -> PdgResult<Vec<DataEntry<'_>>> {
         let sql = format!(
             "SELECT {} FROM pdgdata WHERE upper(pdgid) = upper(?1) AND edition = ?2 ORDER BY sort",
             DataEntry::COLUMNS
         );
         let mut stmt = self.conn.prepare(&sql)?;
         Ok(stmt
-            .query_map([pdgid.as_str(), self.edition()], |row| {
+            .query_map([pdgid.as_ref(), edition], |row| {
                 DataEntry::from_row(self, row)
             })?
             .collect::<Result<Vec<_>, _>>()?)
@@ -759,9 +791,10 @@ impl Pdg {
             .query_map([&pdgid], |row| PdgMeasurement::try_from(row))?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut value_stmt = self.conn.prepare(
-            "SELECT column_name, value_text, unit_text, display_value_text, display_power_of_ten, display_in_percent, limit_type, used_in_average, used_in_fit, value, error_positive, error_negative, stat_error_positive, stat_error_negative, syst_error_positive, syst_error_negative, sort FROM pdgmeasurement_values WHERE pdgmeasurement_id = ?1 ORDER BY sort",
-        )?;
+        let mut value_stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM pdgmeasurement_values AS v WHERE pdgmeasurement_id = ?1 ORDER BY v.sort, v.id",
+            PdgMeasurementValue::COLUMNS,
+        ))?;
         let mut footnote_stmt = self.conn.prepare(
             "SELECT pdgfootnote.pdgid, footnote_index, text, changebar FROM pdgmeasurement_footnote JOIN pdgfootnote ON pdgfootnote.id = pdgmeasurement_footnote.pdgfootnote_id WHERE pdgmeasurement_id = ?1 ORDER BY footnote_index",
         )?;
@@ -775,6 +808,30 @@ impl Pdg {
         }
 
         Ok(measurements)
+    }
+
+    /// Returns each value attached to an exact Listings identifier with its snapshot-local row keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the query cannot be executed.
+    pub fn measurement_value_rows_for(
+        &self,
+        pdgid: impl AsRef<str>,
+    ) -> PdgResult<Vec<PdgMeasurementValueRow>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {}, m.id, v.id, m.comment, m.confidence_level,
+                    r.document_id, r.publication_name, r.publication_year, r.doi, r.inspire_id, r.title
+             FROM pdgmeasurement AS m
+             JOIN pdgmeasurement_values AS v ON v.pdgmeasurement_id = m.id
+             JOIN pdgreference AS r ON r.id = m.pdgreference_id
+             WHERE m.pdgid = ?1
+             ORDER BY m.sort, m.id, v.sort, v.id",
+            PdgMeasurementValue::COLUMNS,
+        ))?;
+        Ok(stmt
+            .query_map([pdgid.as_ref()], PdgMeasurementValueRow::from_row)?
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     fn expand_decay_states(
@@ -1325,6 +1382,21 @@ mod tests {
 
     fn test_pdg() -> Pdg {
         Pdg::open_path(TEST_DB_PATH).unwrap()
+    }
+
+    #[test]
+    fn pinned_queries_expose_exact_editions_and_sqlite_row_keys() {
+        let db = test_pdg();
+        let history = db.data_for_edition("S012.1", "2024").unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].edition, "2024");
+        assert_eq!(db.edition(), "2025");
+        let rows = db.measurement_value_rows_for("S012R1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].measurement_id, 13191);
+        assert_eq!(rows[0].value_id, 14865);
+        assert_eq!(rows[0].reference.document_id.trim(), "DOYLE 1969");
+        assert_eq!(rows[0].value.value, Some(0.67));
     }
 
     #[test]

@@ -28,7 +28,9 @@ mod pdgitem;
 pub use pdgitem::{PdgItem, PdgItemChild, PdgItemType};
 
 mod pdgmeasurement;
-pub use pdgmeasurement::{PdgMeasurement, PdgMeasurementValue, PdgReference};
+pub use pdgmeasurement::{
+    PdgMeasurement, PdgMeasurementValue, PdgMeasurementValueRow, PdgReference,
+};
 
 mod conversions;
 pub use conversions::QuantumNumberConversionError;
