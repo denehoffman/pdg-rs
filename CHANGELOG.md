@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0](https://github.com/denehoffman/pdg-rs/compare/pdg-rs-v0.2.0...pdg-rs-v0.3.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **database:** Pdg::db() and SQLite-related errors now use rusqlite 0.40 types.
+
+### Features
+
+* **database:** Expose pinned lookups and align SQLite ([136700f](https://github.com/denehoffman/pdg-rs/commit/136700fb86ae23b884213ee9fbe8b4a8ca89121f))
+
 ## [0.2.0](https://github.com/denehoffman/pdg-rs/compare/pdg-rs-v0.1.3...pdg-rs-v0.2.0) (2026-11-25)
 
 
